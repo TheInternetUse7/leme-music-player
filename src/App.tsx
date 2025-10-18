@@ -35,6 +35,8 @@ function App() {
   
   const audioRef = useRef<HTMLAudioElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const createdUrlsRef = useRef<Set<string>>(new Set())
+  const previousTrackUrlRef = useRef<string | null>(null)
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
@@ -54,16 +56,37 @@ function App() {
         const url = URL.createObjectURL(file)
         const audio = new Audio(url)
         
-        return new Promise<Track>((resolve) => {
-          audio.addEventListener('loadedmetadata', () => {
-            resolve({
+        return new Promise<Track>((resolve, reject) => {
+          const cleanup = () => {
+            audio.removeEventListener('loadedmetadata', onMetadata)
+            audio.removeEventListener('error', onError)
+            audio.src = '' // Release the audio element's reference to the blob
+            audio.load() // Force cleanup
+          }
+
+          const onMetadata = () => {
+            const track = {
               id: Math.random().toString(36).substr(2, 9),
               file,
               title: file.name.replace(/\.[^/.]+$/, ''),
               duration: audio.duration,
               url
-            })
-          })
+            }
+            // Register the URL for cleanup on unmount
+            createdUrlsRef.current.add(url)
+            cleanup()
+            resolve(track)
+          }
+
+          const onError = () => {
+            cleanup()
+            // Don't register failed URLs, just clean them up immediately
+            URL.revokeObjectURL(url)
+            reject(new Error(`Failed to load metadata for ${file.name}`))
+          }
+
+          audio.addEventListener('loadedmetadata', onMetadata)
+          audio.addEventListener('error', onError)
         })
       })
     )
@@ -176,17 +199,33 @@ function App() {
   }
 
   const removeTrack = (id: string) => {
-    const trackToRemove = tracks.find(t => t.id === id)
-    if (trackToRemove) {
-      URL.revokeObjectURL(trackToRemove.url)
+    const trackIndex = tracks.findIndex(t => t.id === id)
+    if (trackIndex === -1) return
+
+    const trackToRemove = tracks[trackIndex]
+    
+    // If removing the currently playing track, stop playback first
+    if (currentTrackIndex === trackIndex) {
+      if (audioRef.current) {
+        audioRef.current.pause()
+        audioRef.current.src = ''
+        audioRef.current.load()
+      }
+      setCurrentTrackIndex(null)
+      setIsPlaying(false)
     }
     
+    // Clean up the object URL
+    URL.revokeObjectURL(trackToRemove.url)
+    createdUrlsRef.current.delete(trackToRemove.url)
+    
+    // Update tracks array
     const newTracks = tracks.filter(t => t.id !== id)
     setTracks(newTracks)
     
-    if (currentTrackIndex !== null && tracks[currentTrackIndex]?.id === id) {
-      setCurrentTrackIndex(null)
-      setIsPlaying(false)
+    // Adjust current track index if necessary
+    if (currentTrackIndex !== null && currentTrackIndex > trackIndex) {
+      setCurrentTrackIndex(currentTrackIndex - 1)
     }
   }
 
@@ -194,10 +233,35 @@ function App() {
 
   useEffect(() => {
     if (currentTrack && audioRef.current) {
-      audioRef.current.src = currentTrack.url
-      audioRef.current.play()
+      // Only restart playback if the track URL actually changed
+      if (previousTrackUrlRef.current !== currentTrack.url) {
+        audioRef.current.src = currentTrack.url
+        audioRef.current.play()
+        previousTrackUrlRef.current = currentTrack.url
+      }
+    } else {
+      // No track selected, clear the reference
+      previousTrackUrlRef.current = null
     }
-  }, [currentTrackIndex])
+  }, [currentTrackIndex, currentTrack])
+
+  // Cleanup all object URLs on component unmount only
+  useEffect(() => {
+    return () => {
+      // Revoke all object URLs to prevent memory leaks
+      createdUrlsRef.current.forEach(url => {
+        URL.revokeObjectURL(url)
+      })
+      createdUrlsRef.current.clear()
+      
+      // Clean up audio element
+      if (audioRef.current) {
+        audioRef.current.pause()
+        audioRef.current.src = ''
+        audioRef.current.load()
+      }
+    }
+  }, [])
 
   return (
     <div className="min-h-screen bg-base-200">
@@ -267,7 +331,7 @@ function App() {
                   />
                 </div>
                 
-                <div className="overflow-y-auto max-h-96">
+                <div className="overflow-y-auto" style={{maxHeight: '400px'}}>
                   <table className="table table-zebra">
                     <thead>
                       <tr>
